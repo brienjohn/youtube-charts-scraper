@@ -2,7 +2,7 @@ name: Scrape YouTube Charts
 
 on:
   schedule:
-    - cron: "0 4 * * *"   # 每天 UTC 04:00 = 台北 12:00
+    - cron: "0 4 * * *"   # 每天 UTC 04:00 = 台北 12:00（被 YouTube 擋住期間只有週一真的會跑，見下方「決定今天要不要跑」）
   workflow_dispatch:
     inputs:
       mode:
@@ -15,12 +15,30 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: 決定今天要不要跑
+        # 2026-11-14 起 YouTube 對雲端機器顯示人機驗證畫面。被擋的期間（data/_youtube_status.txt 是 blocked）
+        # 只在每週一試一次，其他天直接結束，不裝瀏覽器、不空跑；試通了爬蟲會把狀態改回 ok，隔天起自動恢復每天抓取。
+        # 手動執行一律照跑。
+        id: gate
+        run: |
+          status=$(cat data/_youtube_status.txt 2>/dev/null || echo ok)
+          weekday=$(date -u +%u)
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "$status" != "blocked" ] || [ "$weekday" = "1" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "YouTube 目前仍被人機驗證擋住，今天不抓，週一再試。"
+          fi
       - uses: actions/setup-node@v4
+        if: steps.gate.outputs.run == 'true'
         with:
           node-version: "20"
       - run: npm install
+        if: steps.gate.outputs.run == 'true'
       - run: npx playwright install --with-deps chromium
+        if: steps.gate.outputs.run == 'true'
       - name: Determine mode
+        if: steps.gate.outputs.run == 'true'
         id: mode
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -28,8 +46,13 @@ jobs:
           else
             echo "mode=current" >> "$GITHUB_OUTPUT"
           fi
-      - run: node youtube_charts_scrape.js --mode ${{ steps.mode.outputs.mode }}
+      - id: scrape
+        if: steps.gate.outputs.run == 'true'
+        run: node youtube_charts_scrape.js --mode ${{ steps.mode.outputs.mode }}
       - name: Commit and push
+        # 爬蟲有任何一個榜完全沒抓到時會讓上一步變紅；這一步照樣執行，
+        # 把有抓到的榜、除錯截圖和封鎖狀態存起來（但如果前面步驟沒跑到爬蟲，就不用執行）
+        if: ${{ !cancelled() && steps.scrape.outcome != 'skipped' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"

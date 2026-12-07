@@ -101,12 +101,28 @@ async function debugCapture(page, label) {
   });
 }
 
+// 榜單每一列的縮圖元素：找得到代表榜單有正常顯示
+const THUMB_SELECTOR = '[aria-label*="thumbnail" i], img[alt*="thumbnail" i]';
+
+// 這次執行中有幾個頁面是被人機驗證擋下來的（給最後的總結訊息用）
+let blockedPageCount = 0;
+
+// 判斷目前頁面是不是人機驗證畫面：Google 的「異常流量」頁（網址含 /sorry/），或頁面裡有 reCAPTCHA 元件
+async function isBlockedByCaptcha(page) {
+  if (/google\.com\/sorry\//.test(page.url())) return true;
+  const n = await page
+    .locator('iframe[src*="recaptcha"], iframe[title*="reCAPTCHA" i], #recaptcha, .g-recaptcha')
+    .count()
+    .catch(() => 0);
+  return n > 0;
+}
+
 async function scrapeChart(page, url, ctx) {
   await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
 
   // 縮圖元素本身可以用 Playwright 的選取器直接找到（會自動穿透 Shadow DOM），
   // 這比呼叫已經不建議使用的 page.accessibility.snapshot() 更可靠
-  const thumbLocator = page.locator('[aria-label*="thumbnail" i], img[alt*="thumbnail" i]');
+  const thumbLocator = page.locator(THUMB_SELECTOR);
 
   const found = await thumbLocator
     .first()
@@ -115,6 +131,12 @@ async function scrapeChart(page, url, ctx) {
     .catch(() => false);
 
   if (!found) {
+    // 2026-11-14 起 YouTube 對 GitHub 雲端機器改顯示「人機驗證」（reCAPTCHA 選圖片）畫面，
+    // 榜單根本不會出現。之前這種情況只會安靜回傳 0 筆，log 裡看不出是被擋；這裡明確辨認出來並記數
+    if (await isBlockedByCaptcha(page)) {
+      blockedPageCount++;
+      console.error(`[BLOCKED] ${ctx.chartKey}/${ctx.cc}：YouTube 顯示人機驗證畫面，沒有給榜單內容`);
+    }
     await debugCapture(page, `${ctx.cc}_${ctx.chartKey}${ctx.dateSuffix ? "_" + ctx.dateSuffix : ""}`);
     return [];
   }
@@ -343,9 +365,62 @@ function addDaysToYyyymmdd(yyyymmdd, deltaDays) {
   return `${yy}${mm}${dd}`;
 }
 
+// ---- 封鎖狀態：2026-11-14 起 YouTube 對雲端機器顯示人機驗證，整個榜單網站都抓不到。
+// 被擋的期間不每天空跑：狀態記在 data/_youtube_status.txt（blocked 或 ok），
+// workflow 讀這個檔案決定今天要不要跑——被擋時只在每週一試一次，試通了就自動恢復每天抓 ----
+const STATUS_FILE = path.join("data", "_youtube_status.txt");
+
+function readBlockStatus() {
+  try {
+    return fs.readFileSync(STATUS_FILE, "utf8").trim() || "ok";
+  } catch {
+    return "ok";
+  }
+}
+
+function writeBlockStatus(status) {
+  fs.mkdirSync(path.dirname(STATUS_FILE), { recursive: true });
+  fs.writeFileSync(STATUS_FILE, `${status}\n`, "utf8");
+}
+
+// 正式開抓前先開一頁（台灣週熱播歌曲）試試看：看得到榜單就回傳 false；
+// 被人機驗證擋住回傳 true；兩者都不是（例如網站改版）也回傳 false，讓後面逐榜抓取照常進行、照常報錯
+async function probeBlocked(page) {
+  const url = buildUrl("TopSongs", "tw", "weekly", null);
+  console.log(`[試抓] ${url}`);
+  await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => null);
+  const found = await page
+    .locator(THUMB_SELECTOR)
+    .first()
+    .waitFor({ state: "attached", timeout: 20000 })
+    .then(() => true)
+    .catch(() => false);
+  if (found) return false;
+  return isBlockedByCaptcha(page);
+}
+
 async function runCurrent(page, outDir, limitMarkets) {
+  const previousStatus = readBlockStatus();
+  if (await probeBlocked(page)) {
+    writeBlockStatus("blocked");
+    if (previousStatus !== "blocked") {
+      // 剛開始被擋的那一天讓 workflow 變紅一次，GitHub 會寄信通知；之後就安靜等每週一再試
+      console.error("[失敗] YouTube 開始對這台機器顯示人機驗證畫面，今天完全抓不到。之後改成每週一試一次，試通了會自動恢復每天抓取。");
+      process.exitCode = 1;
+    } else {
+      console.log("[略過] YouTube 仍然顯示人機驗證畫面，這次不抓，下週一再試。");
+    }
+    return;
+  }
+  if (previousStatus === "blocked") {
+    console.log("[恢復] YouTube 不再顯示人機驗證畫面，恢復每天抓取。");
+  }
+  writeBlockStatus("ok");
+
   const today = taipeiDateString(0);
   const marketEntries = limitMarkets ? Object.entries(MARKETS).slice(0, limitMarkets) : Object.entries(MARKETS);
+  // 全部市場都 0 筆、或整個榜處理到一半出錯的榜，最後統一回報並讓 workflow 變紅
+  const failedCharts = [];
 
   for (const spec of CURRENT_CHARTS) {
     // 不管這個榜最後成功還是失敗，開始跟結束都無條件印一行——
@@ -380,17 +455,30 @@ async function runCurrent(page, outDir, limitMarkets) {
       writeCsvWithBom(path.join(outDir, `youtube_${spec.key}_${today}.csv`), allRows);
       console.log(`[OK] ${spec.key}: 共 ${allRows.length} 筆`);
       if (!allRows.length) {
-        // 這個榜當天在所有市場都是 0 筆，是很不尋常的狀況，用非致命的方式喊出來，
-        // 至少在 Actions 執行紀錄的 log 裡會看得到，不會完全被吞掉
+        // 這個榜當天在所有市場都是 0 筆，代表今天這個榜完全沒抓到。
+        // 以前只印這行、程式照樣「成功」結束，結果 2026-11-14 起連續好幾週沒有任何 YouTube 資料，
+        // 排程卻天天綠燈；現在記下來，最後讓整個 workflow 變紅
         console.error(`[ERROR] ${spec.key} 今天全部市場都是 0 筆，請檢查除錯截圖`);
+        failedCharts.push(spec.key);
       }
     } catch (e) {
       // 這一層是新加的：涵蓋整個榜的處理過程，包含上面 try/catch 完全沒包到的部分
       // （例如寫檔案、市場之間的等待）。之前這些地方一旦出錯會直接把整支程式炸掉，
       // 後面排在更後面的榜單就連嘗試的機會都沒有，卻又不會留下任何看得到的紀錄
       console.error(`[FATAL] ${spec.key} 這一整個榜的處理過程中途出了問題，跳過、繼續下一個榜：${e && e.stack || e}`);
+      failedCharts.push(spec.key);
     }
     console.log(`########## [結束] ${spec.key} ##########\n`);
+  }
+
+  if (failedCharts.length) {
+    console.error(`\n[失敗] ${CURRENT_CHARTS.length} 個榜裡有 ${failedCharts.length} 個今天完全沒抓到資料：${failedCharts.join("、")}`);
+    if (blockedPageCount) {
+      console.error(`（其中 ${blockedPageCount} 個頁面是 YouTube 顯示人機驗證畫面、不給榜單內容，不是程式解析的問題）`);
+    }
+    // 不直接 process.exit，讓瀏覽器正常關閉；workflow 的「Commit and push」步驟設成照樣執行，
+    // 有抓到的榜和除錯截圖仍會存檔
+    process.exitCode = 1;
   }
 }
 
